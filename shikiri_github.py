@@ -166,22 +166,33 @@ class GitHub:
 # 1. Register claims when a PR is merged
 # ---------------------------------------------------------------------------
 
-def _claims_before_merge(gh, repo, number, merged_at, cfg):
+def _claims_before_merge(gh, repo, number, merged_at, head_sha, cfg):
     """Return ({login: claim}, refused) using only text that existed
-    before the merge."""
+    before the merge and was about the code that was merged.
+
+    A review must be on the PR's final head commit. A comment (which
+    names no commit) must come after the last commit was made. A claim
+    about code that later changed is refused, so the reviewer counts as
+    missing unless it claimed again on the final code."""
     claims, refused = {}, []
     sources = []
+    last_commit_at = None
+    for c in gh.paginate(f"repos/{repo}/pulls/{number}/commits"):
+        d = ((c.get("commit") or {}).get("committer") or {}).get("date")
+        if d and (last_commit_at is None or parse_time(d) > last_commit_at):
+            last_commit_at = parse_time(d)
     for r in gh.paginate(f"repos/{repo}/pulls/{number}/reviews"):
         login = (r.get("user") or {}).get("login")
         if r.get("submitted_at") and login:
-            sources.append(("review", r["id"], login,
-                            r["submitted_at"], None, r.get("body") or ""))
+            sources.append(("review", r["id"], login, r["submitted_at"], None,
+                            r.get("body") or "", r.get("commit_id")))
     for c in gh.paginate(f"repos/{repo}/issues/{number}/comments"):
         login = (c.get("user") or {}).get("login")
         if login:
             sources.append(("comment", c["id"], login, c["created_at"],
-                            c.get("updated_at"), c.get("body") or ""))
-    for kind, sid, login, at, updated, body in sorted(sources, key=lambda s: s[3]):
+                            c.get("updated_at"), c.get("body") or "", None))
+    for kind, sid, login, at, updated, body, commit in sorted(
+            sources, key=lambda s: s[3]):
         p = parse_claim(body, cfg["prediction"])
         if p is None:
             continue
@@ -192,12 +203,21 @@ def _claims_before_merge(gh, repo, number, merged_at, cfg):
             refused.append({"login": login, "id": sid,
                             "reason": "edited after merge"})
             continue
+        if kind == "review" and commit and head_sha and commit != head_sha:
+            refused.append({"login": login, "id": sid,
+                            "reason": "reviewed an older commit"})
+            continue
+        if ((kind == "comment" or not commit) and last_commit_at
+                and parse_time(at) < last_commit_at):
+            refused.append({"login": login, "id": sid,
+                            "reason": "made before the last commit"})
+            continue
         if login == cfg["judge"]:
             refused.append({"login": login, "id": sid,
                             "reason": "the judge cannot make claims"})
             continue
         claims[login] = {"p": p, "source": {
-            "type": kind, "id": sid, "at": at,
+            "type": kind, "id": sid, "at": at, "commit": commit,
             "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}}
     return claims, refused
 
@@ -213,17 +233,29 @@ def register_merged_pr(gh, ledger: Ledger, cfg: dict, repo: str,
     if not pr.get("merged_at"):
         return {"pr": number, "skipped": "not merged"}
     merged_at = parse_time(pr["merged_at"])
-    claims, refused = _claims_before_merge(gh, repo, number, merged_at, cfg)
+    head_sha = (pr.get("head") or {}).get("sha")
+    claims, refused = _claims_before_merge(gh, repo, number, merged_at,
+                                           head_sha, cfg)
+    # The judging terms are fixed now, with the claims. Changing the
+    # config later only affects PRs merged later.
     subject_base = {"kind": "pr", "repo": repo, "pr": number,
                     "merge_sha": pr.get("merge_commit_sha"),
+                    "head_sha": head_sha,
                     "base": (pr.get("base") or {}).get("ref"),
-                    "merged_at": iso(merged_at)}
+                    "merged_at": iso(merged_at),
+                    "terms": {k: cfg[k] for k in
+                              ("prediction", "window_days", "bug_label", "judge")}}
     result = {"pr": number, "registered": [], "already": [],
               "no_claim": [], "refused": refused}
     for login, c in sorted(claims.items()):
         def check(entries, login=login):
-            if any(e["kind"] == "register" and e["actor"] == login
-                   and _same_pr(e, repo, number) for e in entries):
+            # One decision per reviewer per PR: a claim, or a "missing"
+            # mark. Whichever was recorded first stands.
+            if any(_same_pr(e, repo, number) and (
+                    (e["kind"] == "register" and e["actor"] == login)
+                    or (e["kind"] == "no_claim"
+                        and e["payload"].get("reviewer") == login))
+                   for e in entries):
                 raise _Duplicate()
         try:
             e = ledger.register(
@@ -261,17 +293,16 @@ def sweep(gh, ledger: Ledger, cfg: dict, repo: str, days: float = 14,
     before each merge is used, so registering late changes nothing."""
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=days)
-    seen = {(e["payload"].get("subject") or {}).get("pr") for e in ledger.entries
-            if e["kind"] in ("register", "no_claim")
-            and (e["payload"].get("subject") or {}).get("repo") == repo}
+    # Every recent merge is re-run, not only ones never seen: a run that
+    # stopped half way (some claims recorded, others not) gets completed.
+    # Re-running is safe: each reviewer gets at most one record per PR.
     done = []
     for pr in gh.paginate(f"repos/{repo}/pulls",
                           {"state": "closed", "sort": "updated",
                            "direction": "desc"}):
         if parse_time(pr["updated_at"]) < cutoff:
             break
-        if (pr.get("merged_at") and parse_time(pr["merged_at"]) >= cutoff
-                and pr["number"] not in seen):
+        if pr.get("merged_at") and parse_time(pr["merged_at"]) >= cutoff:
             r = register_merged_pr(gh, ledger, cfg, repo, pr["number"])
             if r.get("registered") or r.get("no_claim"):
                 done.append(r)
@@ -323,10 +354,17 @@ def find_signals(gh, repo: str, subject: dict, window_end: datetime,
             "bug_issues": sorted(bug_issues)}
 
 
+def _terms(subject: dict, cfg: dict) -> dict:
+    """Judging terms recorded with the claim; config only for old entries."""
+    t = dict(subject.get("terms") or {})
+    for k in ("prediction", "window_days", "bug_label", "judge"):
+        t.setdefault(k, cfg[k])
+    return t
+
+
 def judge(gh, ledger: Ledger, cfg: dict, repo: str,
           now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
-    window = timedelta(days=cfg["window_days"])
     judged = {e["payload"]["registration"] for e in ledger.entries
               if e["kind"] == "outcome"}
     by_pr: dict[int, list] = {}
@@ -334,24 +372,26 @@ def judge(gh, ledger: Ledger, cfg: dict, repo: str,
         s = e["payload"].get("subject") or {}
         if (e["kind"] == "register" and s.get("kind") == "pr"
                 and s.get("repo") == repo and e["seq"] not in judged
-                and cfg["prediction"] in e["payload"]["predictions"]):
+                and _terms(s, cfg)["prediction"] in e["payload"]["predictions"]):
             by_pr.setdefault(s["pr"], []).append(e)
     result = {"judged": [], "waiting": []}
     for number, regs in sorted(by_pr.items()):
         subject = regs[0]["payload"]["subject"]
-        window_end = parse_time(subject["merged_at"]) + window
+        terms = _terms(subject, cfg)       # as fixed when the claims were made
+        window_end = (parse_time(subject["merged_at"])
+                      + timedelta(days=terms["window_days"]))
         if window_end > now:
             result["waiting"].append({"pr": number, "due": iso(window_end)})
             continue
-        ev = find_signals(gh, repo, subject, window_end, cfg)
+        ev = find_signals(gh, repo, subject, window_end, terms)
         ok = not (ev["reverted_by"] or ev["bug_issues"])
+        name = terms["prediction"]
         for e in regs:
             try:
-                ledger.record_outcome(cfg["judge"], e["seq"],
-                                      {cfg["prediction"]: ok},
-                                      authorized={cfg["judge"]}, evidence=ev)
+                ledger.record_outcome(terms["judge"], e["seq"], {name: ok},
+                                      authorized={terms["judge"]}, evidence=ev)
                 result["judged"].append({"pr": number, "actor": e["actor"],
-                                         cfg["prediction"]: ok})
+                                         name: ok})
             except ValueError as err:
                 if "already recorded" not in str(err):
                     raise
@@ -375,13 +415,15 @@ def scorecard(ledger: Ledger, cfg: dict, repo: str | None = None) -> dict:
     rows: dict[str, dict] = {}
     pr_results = {}
     for e in ledger.entries:
-        if e["kind"] == "register" and mine(e) and name in e["payload"]["predictions"]:
+        n = (_terms(e["payload"].get("subject") or {}, cfg)["prediction"]
+             if e["kind"] == "register" else name)
+        if e["kind"] == "register" and mine(e) and n in e["payload"]["predictions"]:
             r = rows.setdefault(e["actor"], {"claims": 0, "missing": 0, "pairs": []})
             r["claims"] += 1
             o = outcomes.get(e["seq"])
             if o is not None:
-                y = o["payload"]["outcomes"][name]
-                r["pairs"].append((e["payload"]["predictions"][name], y))
+                y = o["payload"]["outcomes"][n]
+                r["pairs"].append((e["payload"]["predictions"][n], y))
                 pr_results[e["payload"]["subject"]["pr"]] = y
         elif e["kind"] == "no_claim" and mine(e):
             rows.setdefault(e["payload"]["reviewer"],

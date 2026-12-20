@@ -37,14 +37,22 @@ class FakeGitHub:
         self.pulls, self.reviews, self.comments = {}, {}, {}
         self.commits, self.issues = [], []
 
-    def add_pr(self, n, merged_h=0, base="main", reviews=(), comments=()):
+    def add_pr(self, n, merged_h=0, base="main", reviews=(), comments=(),
+               pushes=((f"head", -100),)):
+        """pushes: (sha, hour) of each commit; the last one is the head.
+        reviews: (login, hour, body) or (login, hour, body, commit_sha)."""
+        head = pushes[-1][0] if pushes else None
         self.pulls[n] = {"number": n, "merged_at": None if merged_h is None else ts(merged_h),
                          "updated_at": ts(merged_h or 0),
                          "merge_commit_sha": f"{n:04d}abcdef0123456789abcdef0123456789abcd",
-                         "base": {"ref": base}}
-        self.reviews[n] = [{"id": 1000 * n + i, "user": {"login": u},
-                            "submitted_at": ts(h), "body": b}
-                           for i, (u, h, b) in enumerate(reviews)]
+                         "head": {"sha": head}, "base": {"ref": base}}
+        self.pr_commits = getattr(self, "pr_commits", {})
+        self.pr_commits[n] = [{"sha": sha, "commit": {"committer": {"date": ts(h)}}}
+                              for sha, h in pushes]
+        self.reviews[n] = [{"id": 1000 * n + i, "user": {"login": r[0]},
+                            "submitted_at": ts(r[1]), "body": r[2],
+                            "commit_id": r[3] if len(r) > 3 else head}
+                           for i, r in enumerate(reviews)]
         self.comments[n] = [{"id": 2000 * n + i, "user": {"login": u},
                              "created_at": ts(h), "updated_at": ts(e if e is not None else h),
                              "body": b}
@@ -61,6 +69,8 @@ class FakeGitHub:
         rest = path.strip("/").split("/")[3:]
         if rest == ["pulls"]:
             return sorted(self.pulls.values(), key=lambda p: p["updated_at"], reverse=True)
+        if rest[0] == "pulls" and rest[2:] == ["commits"]:
+            return self.pr_commits.get(int(rest[1]), [])
         if rest[0] == "pulls" and rest[2:] == ["reviews"]:
             return self.reviews.get(int(rest[1]), [])
         if rest[0] == "issues" and rest[2:] == ["comments"]:
@@ -268,7 +278,78 @@ def test_sweep_registers_missed_merges_once():
     done = sg.sweep(gh, led, cfg(), REPO, now=T0 + timedelta(days=1))
     assert [d["pr"] for d in done] == [30]
     assert sg.sweep(gh, led, cfg(), REPO, now=T0 + timedelta(days=1)) == []
-    assert len(led.entries) == 1
+    assert len(led.entries) == 1          # re-running adds nothing
+
+
+def test_claims_must_be_about_the_code_that_was_merged():
+    gh = FakeGitHub()
+    gh.add_pr(40, merged_h=10, pushes=(("c1", 0), ("c2", 5)),   # c2 pushed at 5h
+              reviews=[("stale-review", 2, "shikiri: bug_free=0.9", "c1"),
+                       ("fresh-review", 6, "shikiri: bug_free=0.7", "c2"),
+                       ("updated", 2, "shikiri: bug_free=0.2", "c1"),
+                       ("updated", 7, "shikiri: bug_free=0.6", "c2")],
+              comments=[("stale-comment", 3, "shikiri: bug_free=0.9", None),
+                        ("fresh-comment", 8, "shikiri: bug_free=0.8", None)])
+    led = ledger()
+    c = cfg(reviewers=["stale-review", "fresh-review", "stale-comment"])
+    r = sg.register_merged_pr(gh, led, c, REPO, 40)
+    got = {x["actor"]: x["bug_free"] for x in r["registered"]}
+    assert got == {"fresh-review": 0.7, "updated": 0.6, "fresh-comment": 0.8}, got
+    reasons = {(x["login"], x["reason"]) for x in r["refused"]}
+    assert ("stale-review", "reviewed an older commit") in reasons
+    assert ("stale-comment", "made before the last commit") in reasons
+    assert set(r["no_claim"]) == {"stale-review", "stale-comment"}   # counted missing
+    e = [e for e in led.entries if e["actor"] == "fresh-review"][0]
+    assert e["payload"]["subject"]["head_sha"] == "c2"
+    assert e["payload"]["subject"]["source"]["commit"] == "c2"
+
+
+def test_judging_terms_are_fixed_when_claims_are_registered():
+    gh = FakeGitHub()
+    gh.add_pr(41, merged_h=0, reviews=[("bot", -1, "shikiri: bug_free=0.9")])
+    gh.issues = [{"number": 95, "labels": "bug", "created_at": ts(24 * 5),
+                  "updated_at": ts(24 * 5), "title": "x", "body": "since #41"}]
+    led = ledger()
+    sg.register_merged_pr(gh, led, cfg(window_days=7), REPO, 41)
+    later = cfg(window_days=2, bug_label="regression", judge="other-judge")
+    early = sg.judge(gh, led, later, REPO, now=T0 + timedelta(days=3))
+    assert early["judged"] == [], "judged with a window changed after the claim"
+    r = sg.judge(gh, led, later, REPO, now=T0 + timedelta(days=8))
+    assert r["judged"] == [{"pr": 41, "actor": "bot", "bug_free": False}]
+    out = [e for e in led.entries if e["kind"] == "outcome"][0]
+    assert out["actor"] == "shikiri-judge" and out["payload"]["evidence"]["bug_issues"] == [95]
+
+
+def test_missing_mark_stands_against_a_later_claim():
+    gh = FakeGitHub()
+    gh.add_pr(42, merged_h=10)
+    led = ledger()
+    c = cfg(reviewers=["bot"])
+    assert sg.register_merged_pr(gh, led, c, REPO, 42)["no_claim"] == ["bot"]
+    gh.reviews[42] = [{"id": 1, "user": {"login": "bot"}, "submitted_at": ts(9),
+                       "body": "shikiri: bug_free=0.95", "commit_id": "head"}]
+    r = sg.register_merged_pr(gh, led, c, REPO, 42)   # e.g. API lag, or a re-run
+    assert r["registered"] == [] and r["already"] == ["bot"]
+    card = sg.scorecard(led, c, REPO)["reviewers"]["bot"]
+    assert card["claims"] == 0 and card["missing"] == 1
+
+
+def test_sweep_completes_a_run_that_stopped_half_way():
+    gh = FakeGitHub()
+    gh.add_pr(43, merged_h=0, reviews=[("bot-a", -1, "shikiri: bug_free=0.8"),
+                                       ("bot-b", -1, "shikiri: bug_free=0.6")])
+    led = ledger()
+    c = cfg(reviewers=["bot-a", "bot-b", "bot-c"])
+    # A crashed CLI run got as far as bot-a only.
+    led.register("bot-a", f"{REPO}#43 is bug-free", {"bug_free": 0.8},
+                 subject={"kind": "pr", "repo": REPO, "pr": 43,
+                          "merged_at": ts(0), "terms": {}})
+    sg.sweep(gh, led, c, REPO, now=T0 + timedelta(days=1))
+    regs = sorted(e["actor"] for e in led.entries if e["kind"] == "register")
+    miss = [e["payload"]["reviewer"] for e in led.entries if e["kind"] == "no_claim"]
+    assert regs == ["bot-a", "bot-b"] and miss == ["bot-c"]
+    sg.sweep(gh, led, c, REPO, now=T0 + timedelta(days=1))
+    assert len(led.entries) == 3 and led.verify_chain()
 
 
 # ---------------------------------------------------------------------------

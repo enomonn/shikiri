@@ -65,8 +65,12 @@ What happens:
 
 - **On merge**, every review and PR comment written *before the merge*
   is read; each reviewer's last `shikiri:` line becomes a claim in the
-  ledger. Claims made after the merge, comments edited after the merge,
-  and claims by the judge are refused.
+  ledger. Refused: claims made after the merge, comments edited after
+  the merge, claims by the judge, and claims about code that later
+  changed (a review of an older commit, or a comment made before the
+  last push). The judging terms (window, label, prediction name, judge)
+  are fixed in the ledger with the claims; changing the config later
+  only affects PRs merged later.
 - **After the window** (default 7 days), a program — the judge, never a
   reviewer — records the outcome: *not bug-free* if the merge was
   reverted on its branch, or an issue labelled `bug` referencing the PR
@@ -80,8 +84,9 @@ What happens:
 Built so a reviewer cannot flatter its own score:
 
 - **No cherry-picking.** Every merged PR is a question. A listed
-  reviewer that makes no claim gets a `Missing` mark instead of quietly
-  skipping hard PRs.
+  reviewer that makes no claim on the final code gets a `Missing` mark
+  instead of quietly skipping hard PRs, and that mark cannot be
+  replaced by a claim later.
 - **No easier questions.** Only the one prediction name in the config
   (`bug_free`) is read.
 - **No self-grading.** The judge is a separate actor; the ledger
@@ -92,7 +97,9 @@ Built so a reviewer cannot flatter its own score:
 Honest limits: "no revert and no bug issue" is a signal, not proof that
 a PR was bug-free. GitHub's API does not expose edit times of review
 bodies, so a review edited after merge is not detected (GitHub's UI
-marks it as edited). Needs `pull_request_target` (it never checks out or
+marks it as edited). A comment names no commit, so "made after the
+last push" uses the last commit's committer date, which a pusher can
+set. Needs `pull_request_target` (it never checks out or
 runs PR code) and `contents: write` to push the ledger branch.
 
 ## Roles at a glance
