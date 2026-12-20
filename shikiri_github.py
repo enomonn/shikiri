@@ -598,9 +598,12 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default=".github/shikiri.json")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("register", help="register claims of a merged PR")
+    p = sub.add_parser("register", help="register claims of merged PRs")
     p.add_argument("--pr", type=int,
-                   help="PR number (default: from the GitHub event)")
+                   help="PR number (default: the PR in the GitHub event, or, "
+                        "on a push event, every PR merged recently)")
+    p.add_argument("--days", type=float, default=2,
+                   help="look-back for the push-event case (default: %(default)s)")
     p = sub.add_parser("judge", help="record outcomes whose window has passed "
                        "(first registers any merged PRs that were missed)")
     p.add_argument("--no-sweep", action="store_true")
@@ -615,11 +618,18 @@ def main(argv=None) -> int:
         gh = GitHub()
         if args.cmd == "register":
             number = args.pr
-            if number is None:
+            if number is None and os.environ.get("GITHUB_EVENT_PATH"):
                 ev = json.loads(Path(os.environ["GITHUB_EVENT_PATH"])
                                 .read_text(encoding="utf-8"))
-                number = ev["pull_request"]["number"]
-            print(json.dumps(register_merged_pr(gh, ledger, cfg, args.repo, number)))
+                number = (ev.get("pull_request") or {}).get("number")
+            if number is not None:
+                print(json.dumps(register_merged_pr(gh, ledger, cfg, args.repo, number)))
+            else:
+                # Push to the base branch (the recommended trigger): register
+                # every recently merged PR. Idempotent, so overlapping runs
+                # and re-runs add nothing twice.
+                print(json.dumps({"swept": sweep(gh, ledger, cfg, args.repo,
+                                                 days=args.days)}))
         elif args.cmd == "judge":
             swept = [] if args.no_sweep else sweep(gh, ledger, cfg, args.repo)
             print(json.dumps({"swept": swept,

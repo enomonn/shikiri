@@ -45,7 +45,7 @@ shikiri: bug_free=<probability from 0 to 1 that this PR introduces no bug>
 
 ```text
 .github/shikiri.json                    # reviewers' GitHub logins, e.g. coderabbitai[bot]
-.github/workflows/shikiri-register.yml  # on merge: record the claims
+.github/workflows/shikiri-register.yml  # on push to main (= after a merge): record the claims
 .github/workflows/shikiri-judge.yml     # daily: judge outcomes, update scorecard
 ```
 
@@ -63,7 +63,8 @@ Use each bot's exact login as shown on its reviews.
 
 What happens:
 
-- **On merge**, every review and PR comment written *before the merge*
+- **After a merge** (on the push to your default branch), for each
+  recently merged PR, every review and PR comment written *before the merge*
   is read; each reviewer's last `shikiri:` line becomes a claim in the
   ledger. Refused: claims made after the merge, comments edited after
   the merge, claims by the judge, and claims about code that later
@@ -101,8 +102,9 @@ a PR was bug-free. GitHub's API does not expose edit times of review
 bodies, so a review edited after merge is not detected (GitHub's UI
 marks it as edited). A comment names no commit, so "made after the
 last push" uses the last commit's committer date, which a pusher can
-set. Needs `pull_request_target` (it never checks out or
-runs PR code) and `contents: write` to push the ledger branch.
+set. Needs `contents: write` to push the ledger branch. It does not use
+`pull_request_target` (GitHub blocks it on public repositories by
+default) and never checks out or runs PR code.
 
 ## Roles at a glance
 

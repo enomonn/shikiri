@@ -512,12 +512,12 @@ def test_action_script_end_to_end():
     now = datetime.now(timezone.utc)
     gh = FakeGitHub()
     global T0
-    saved, T0 = T0, now - timedelta(days=10)
+    saved, T0 = T0, now - timedelta(hours=2)
     try:
         gh.add_pr(1, merged_h=0, reviews=[("coderabbitai[bot]", -1, "shikiri: bug_free=0.9")])
         gh.add_pr(2, merged_h=0, reviews=[("coderabbitai[bot]", -1, "shikiri: bug_free=0.8")])
         sha2 = gh.pulls[2]["merge_commit_sha"]
-        gh.commits = [{"sha": "rv", "date": ts(20),
+        gh.commits = [{"sha": "rv", "date": ts(0.05),       # 3 min after merge
                        "commit": {"message": f"This reverts commit {sha2}."}}]
     finally:
         T0 = saved
@@ -529,7 +529,8 @@ def test_action_script_end_to_end():
     ws = td / "ws" / ".github"
     ws.mkdir(parents=True)
     (ws / "shikiri.json").write_text(json.dumps(
-        {"reviewers": ["coderabbitai[bot]", "copilot"]}), encoding="utf-8")
+        {"reviewers": ["coderabbitai[bot]", "copilot"], "window_days": 0.01}),
+        encoding="utf-8")
     summary = td / "summary.md"
     env = dict(os.environ, GITHUB_TOKEN="t", GITHUB_REPOSITORY=REPO,
                GITHUB_SERVER_URL=f"file://{td / 'remote'}",
@@ -540,9 +541,9 @@ def test_action_script_end_to_end():
                SHIKIRI_HOME=str(ROOT))
     (td / "tmp").mkdir()
     script = str(ROOT / "scripts" / "github-action.sh")
-    for n in (1, 2):
-        ev = td / f"ev{n}.json"
-        ev.write_text(json.dumps({"pull_request": {"number": n}}))
+    ev = td / "push.json"                       # the recommended trigger
+    ev.write_text(json.dumps({"ref": "refs/heads/main"}))
+    for _ in range(2):                          # second run: a re-run, adds nothing
         r = subprocess.run(["bash", script], env=dict(env, SHIKIRI_COMMAND="register",
                            GITHUB_EVENT_PATH=str(ev)), capture_output=True, text=True)
         assert r.returncode == 0, r.stderr + r.stdout
@@ -557,12 +558,18 @@ def test_action_script_end_to_end():
     kinds = [e["kind"] for e in led.entries]
     assert kinds.count("register") == 2 and kinds.count("no_claim") == 2
     assert kinds.count("outcome") == 2 and led.verify_chain()
+    got = {led.entries[e["payload"]["registration"]]["payload"]["subject"]["pr"]:
+           e["payload"]["outcomes"]["bug_free"] for e in led.entries if e["kind"] == "outcome"}
+    assert got == {1: True, 2: False}, got
+    tracked = subprocess.run(["git", "-C", str(out), "ls-files"],
+                             capture_output=True, text=True).stdout.split()
+    assert sorted(tracked) == ["SCORECARD.md", "ledger.jsonl"], tracked   # no lock files
     card = (out / "SCORECARD.md").read_text(encoding="utf-8")
     assert "coderabbitai[bot]" in card and "copilot" in card
     assert "Shikiri scorecard" in summary.read_text(encoding="utf-8")
     log = subprocess.run(["git", "-C", str(out), "log", "--format=%an %s"],
                          capture_output=True, text=True).stdout.splitlines()
-    assert len(log) == 3 and all(l.startswith("shikiri-judge shikiri:") for l in log)
+    assert len(log) == 2 and all(l.startswith("shikiri-judge shikiri:") for l in log), log
 
 
 if __name__ == "__main__":

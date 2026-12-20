@@ -1,8 +1,11 @@
-# Copy to .github/workflows/ — registers AI reviewers' claims when a PR is merged.
+# Copy to .github/workflows/ — registers AI reviewers' claims after PRs are merged.
+# Runs on every push to the default branch (a merge is such a push) and
+# registers recently merged PRs. Re-running is safe: nothing is recorded twice.
+# (pull_request_target is not used: GitHub blocks it on public repos by default.)
 name: shikiri register
 on:
-  pull_request_target:        # runs with the base repo's code, so forks work;
-    types: [closed]           # the PR's own code is never checked out or run
+  push:
+    branches: [main]          # your default branch
 permissions:
   contents: write             # push the shikiri-ledger branch
   pull-requests: read
@@ -11,10 +14,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   register:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4       # base branch: only to read .github/shikiri.json
+      - uses: actions/checkout@v4       # only to read .github/shikiri.json
         with:
           persist-credentials: false
       - uses: enomonn/shikiri@v0.2

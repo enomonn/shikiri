@@ -37,7 +37,8 @@ for attempt in 1 2 3; do
     run report --out "$work/SCORECARD.md" >> "$GITHUB_STEP_SUMMARY"
   fi
 
-  git add -A
+  # Only the ledger and the scorecard are recorded; lock files are not.
+  git add -- ledger.jsonl $( [ -f SCORECARD.md ] && echo SCORECARD.md )
   if git diff --cached --quiet; then
     echo "nothing to record"; exit 0
   fi
