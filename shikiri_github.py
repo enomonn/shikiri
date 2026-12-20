@@ -405,77 +405,102 @@ def judge(gh, ledger: Ledger, cfg: dict, repo: str,
 _BINS = [(0.0, 0.5), (0.5, 0.7), (0.7, 0.9), (0.9, 1.0001)]
 
 
+_TERM_KEYS = ("prediction", "window_days", "bug_label", "judge")
+
+
+def _terms_key(t: dict) -> tuple:
+    return tuple(t[k] for k in _TERM_KEYS)
+
+
 def scorecard(ledger: Ledger, cfg: dict, repo: str | None = None) -> dict:
-    name = cfg["prediction"]
+    """Scores grouped by judging terms. Claims judged under different
+    terms (another window, label or prediction) are never mixed into
+    one score: each set of terms gets its own table and base rate.
+    The group matching the current config comes first."""
     outcomes = {e["payload"]["registration"]: e for e in ledger.entries
                 if e["kind"] == "outcome"}
-    def mine(e):
-        s = e["payload"].get("subject") or {}
-        return s.get("kind") == "pr" and (repo is None or s.get("repo") == repo)
-    rows: dict[str, dict] = {}
-    pr_results = {}
+    groups: dict[tuple, dict] = {}
+
+    def group(subject):
+        t = _terms(subject, cfg)
+        return groups.setdefault(_terms_key(t), {"terms": t, "rows": {},
+                                                 "pr_results": {}})
+
     for e in ledger.entries:
-        n = (_terms(e["payload"].get("subject") or {}, cfg)["prediction"]
-             if e["kind"] == "register" else name)
-        if e["kind"] == "register" and mine(e) and n in e["payload"]["predictions"]:
-            r = rows.setdefault(e["actor"], {"claims": 0, "missing": 0, "pairs": []})
+        subj = e["payload"].get("subject") or {}
+        if subj.get("kind") != "pr" or (repo is not None and subj.get("repo") != repo):
+            continue
+        if e["kind"] == "register":
+            g = group(subj)
+            n = g["terms"]["prediction"]
+            if n not in e["payload"]["predictions"]:
+                continue
+            r = g["rows"].setdefault(e["actor"], {"claims": 0, "missing": 0, "pairs": []})
             r["claims"] += 1
             o = outcomes.get(e["seq"])
             if o is not None:
                 y = o["payload"]["outcomes"][n]
                 r["pairs"].append((e["payload"]["predictions"][n], y))
-                pr_results[e["payload"]["subject"]["pr"]] = y
-        elif e["kind"] == "no_claim" and mine(e):
-            rows.setdefault(e["payload"]["reviewer"],
-                            {"claims": 0, "missing": 0, "pairs": []})["missing"] += 1
-    # Reference forecast: always predict the base rate over judged PRs.
-    base = (sum(pr_results.values()) / len(pr_results)) if pr_results else None
-    out = {}
-    for actor, r in sorted(rows.items()):
-        pairs = r["pairs"]
-        row = {"claims": r["claims"], "missing": r["missing"],
-               "judged": len(pairs),
-               "coverage": round(r["claims"] / (r["claims"] + r["missing"]), 3)
-               if r["claims"] + r["missing"] else None}
-        if pairs:
-            bs = sum((p - y) ** 2 for p, y in pairs) / len(pairs)
-            ref = sum((base - y) ** 2 for _, y in pairs) / len(pairs)
-            row["brier"] = round(bs, 4)
-            row["skill"] = round(1 - bs / ref, 3) if ref > 0 else None
-            cal = []
-            for lo, hi in _BINS:
-                b = [(p, y) for p, y in pairs if lo <= p < hi]
-                if b:
-                    cal.append({"range": f"{lo:.1f}-{min(hi, 1.0):.1f}",
-                                "n": len(b),
-                                "said": round(sum(p for p, _ in b) / len(b), 3),
-                                "was": round(sum(y for _, y in b) / len(b), 3)})
-            row["calibration"] = cal
-        out[actor] = row
-    return {"base_rate": None if base is None else round(base, 3),
-            "judged_prs": len(pr_results), "reviewers": out}
+                g["pr_results"][subj["pr"]] = y
+        elif e["kind"] == "no_claim":
+            g = group(subj)
+            g["rows"].setdefault(e["payload"]["reviewer"],
+                                 {"claims": 0, "missing": 0, "pairs": []})["missing"] += 1
+    current = _terms_key(_terms({}, cfg))
+    out = []
+    for key in sorted(groups, key=lambda k: (k != current, str(k))):
+        g = groups[key]
+        res = g["pr_results"]
+        # Reference forecast: always predict this group's base rate.
+        base = (sum(res.values()) / len(res)) if res else None
+        reviewers = {}
+        for actor, r in sorted(g["rows"].items()):
+            pairs = r["pairs"]
+            row = {"claims": r["claims"], "missing": r["missing"],
+                   "judged": len(pairs),
+                   "coverage": round(r["claims"] / (r["claims"] + r["missing"]), 3)
+                   if r["claims"] + r["missing"] else None}
+            if pairs:
+                bs = sum((p - y) ** 2 for p, y in pairs) / len(pairs)
+                ref = sum((base - y) ** 2 for _, y in pairs) / len(pairs)
+                row["brier"] = round(bs, 4)
+                row["skill"] = round(1 - bs / ref, 3) if ref > 0 else None
+                cal = []
+                for lo, hi in _BINS:
+                    bn = [(p, y) for p, y in pairs if lo <= p < hi]
+                    if bn:
+                        cal.append({"range": f"{lo:.1f}-{min(hi, 1.0):.1f}",
+                                    "n": len(bn),
+                                    "said": round(sum(p for p, _ in bn) / len(bn), 3),
+                                    "was": round(sum(y for _, y in bn) / len(bn), 3)})
+                row["calibration"] = cal
+            reviewers[actor] = row
+        out.append({"terms": g["terms"], "current": key == current,
+                    "base_rate": None if base is None else round(base, 3),
+                    "judged_prs": len(res), "reviewers": reviewers})
+    return {"groups": out}
 
 
-def report_markdown(card: dict, cfg: dict) -> str:
-    lines = ["# Shikiri scorecard: AI code reviewers", ""]
-    if card["base_rate"] is not None:
-        lines.append(f"Judged PRs: {card['judged_prs']}. "
-                     f"Base rate of `{cfg['prediction']}`: {card['base_rate']:.0%} "
-                     f"(window: {cfg['window_days']} days).")
+def _group_markdown(g: dict) -> list:
+    t = g["terms"]
+    lines = []
+    if g["base_rate"] is not None:
+        lines.append(f"Judged PRs: {g['judged_prs']}. Base rate of "
+                     f"`{t['prediction']}`: {g['base_rate']:.0%}.")
     else:
         lines.append("No outcomes yet.")
     lines += ["",
               "| Reviewer | Claims | Missing | Judged | Brier (lower is better) "
               "| Skill vs base rate |",
               "|---|---|---|---|---|---|"]
-    for actor, r in card["reviewers"].items():
+    for actor, r in g["reviewers"].items():
         skill = r.get("skill")
         lines.append(
             f"| `{actor}` | {r['claims']} | {r['missing']} | {r['judged']} | "
             f"{r.get('brier', '–')} | "
             f"{'–' if skill is None else f'{skill:+.3f}'} |")
     lines.append("")
-    for actor, r in card["reviewers"].items():
+    for actor, r in g["reviewers"].items():
         if r["judged"] and r["judged"] < MIN_OUTCOMES:
             lines.append(f"- ⚠️ `{actor}`: only {r['judged']} judged claims. "
                          f"Too few to judge (wait for {MIN_OUTCOMES}+).")
@@ -483,14 +508,28 @@ def report_markdown(card: dict, cfg: dict) -> str:
             lines.append(f"- `{actor}` said {c['said']:.0%} → was right "
                          f"{c['was']:.0%} of the time (n={c['n']}, "
                          f"range {c['range']})")
-    lines += ["",
-              "Skill > 0: better than always predicting the base rate. "
+    return lines
+
+
+def report_markdown(card: dict, cfg: dict) -> str:
+    lines = ["# Shikiri scorecard: AI code reviewers", ""]
+    if not card["groups"]:
+        lines.append("No claims yet.")
+    for g in card["groups"]:
+        t = g["terms"]
+        head = ("Current terms" if g["current"] else "Earlier terms "
+                "(scored separately, not comparable with the above)")
+        lines += [f"## {head}: `{t['prediction']}`, {t['window_days']}-day window, "
+                  f"label `{t['bug_label']}`", ""]
+        lines += _group_markdown(g)
+        lines.append("")
+    lines += ["Skill > 0: better than always predicting the base rate. "
               "Skill ≤ 0: no better than not reviewing at all. "
-              "Missing: merged PRs where a listed reviewer made no claim.",
+              "Missing: merged PRs where a listed reviewer made no claim on "
+              "the final code.",
               "",
-              "Outcome = no revert and no issue labelled "
-              f"`{cfg['bug_label']}` referencing the PR within the window. "
-              "That is a signal, not proof."]
+              "Outcome = no revert and no issue with the label referencing the "
+              "PR within the window. That is a signal, not proof."]
     return "\n".join(lines) + "\n"
 
 

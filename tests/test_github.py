@@ -258,7 +258,7 @@ def test_scorecard_skill_calibration_and_coverage():
             led.record_outcome("shikiri-judge", e["seq"], {"bug_free": y},
                                authorized={"shikiri-judge"})
         led._append("no_claim", "shikiri-github", {"reviewer": "shy-bot", "subject": subj})
-    card = sg.scorecard(led, c, REPO)
+    card = sg.scorecard(led, c, REPO)["groups"][0]
     r = card["reviewers"]
     assert card["base_rate"] == 0.8
     assert abs(r["base-rate-bot"]["skill"]) < 1e-9
@@ -266,7 +266,7 @@ def test_scorecard_skill_calibration_and_coverage():
     assert r["yes-man"]["skill"] < 0          # confident but adds nothing
     assert r["shy-bot"]["missing"] == 10 and r["shy-bot"]["coverage"] == 0.0
     assert r["oracle"]["coverage"] == 1.0
-    md = sg.report_markdown(card, c)
+    md = sg.report_markdown({"groups": [card]}, c)
     assert "Too few to judge" in md and "`yes-man`" in md and "shy-bot" in md
 
 
@@ -330,8 +330,23 @@ def test_missing_mark_stands_against_a_later_claim():
                        "body": "shikiri: bug_free=0.95", "commit_id": "head"}]
     r = sg.register_merged_pr(gh, led, c, REPO, 42)   # e.g. API lag, or a re-run
     assert r["registered"] == [] and r["already"] == ["bot"]
-    card = sg.scorecard(led, c, REPO)["reviewers"]["bot"]
+    card = sg.scorecard(led, c, REPO)["groups"][0]["reviewers"]["bot"]
     assert card["claims"] == 0 and card["missing"] == 1
+
+
+def test_claims_under_different_terms_are_never_mixed():
+    gh = FakeGitHub()
+    for n in (50, 51):
+        gh.add_pr(n, merged_h=0, reviews=[("bot", -1, "shikiri: bug_free=0.9")])
+    led = ledger()
+    sg.register_merged_pr(gh, led, cfg(window_days=7), REPO, 50)
+    sg.register_merged_pr(gh, led, cfg(window_days=30), REPO, 51)  # config changed
+    sg.judge(gh, led, cfg(window_days=30), REPO, now=T0 + timedelta(days=40))
+    groups = sg.scorecard(led, cfg(window_days=30), REPO)["groups"]
+    assert [g["terms"]["window_days"] for g in groups] == [30, 7]   # current first
+    assert [g["reviewers"]["bot"]["judged"] for g in groups] == [1, 1]
+    md = sg.report_markdown({"groups": groups}, cfg(window_days=30))
+    assert "Current terms" in md and "not comparable" in md
 
 
 def test_sweep_completes_a_run_that_stopped_half_way():
