@@ -571,8 +571,12 @@ def report_markdown(card: dict, cfg: dict) -> str:
         lines.append("No claims yet.")
     for g in card["groups"]:
         t = g["terms"]
-        head = ("Current terms" if g["current"] else "Earlier terms "
-                "(scored separately, not comparable with the above)")
+        if g["current"]:
+            head = "Current terms"
+        elif len(card["groups"]) > 1:
+            head = "Earlier terms (scored separately, not comparable with other tables)"
+        else:
+            head = "Earlier terms (the config has changed since)"
         lines += [f"## {head}: `{t['prediction']}`, {t['window_days']}-day window, "
                   f"label `{t['bug_label']}`", ""]
         lines += _group_markdown(g)

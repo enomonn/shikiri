@@ -347,6 +347,8 @@ def test_claims_under_different_terms_are_never_mixed():
     assert [g["reviewers"]["bot"]["judged"] for g in groups] == [1, 1]
     md = sg.report_markdown({"groups": groups}, cfg(window_days=30))
     assert "Current terms" in md and "not comparable" in md
+    only_old = sg.report_markdown({"groups": groups[1:]}, cfg(window_days=30))
+    assert "not comparable" not in only_old and "config has changed" in only_old
 
 
 def test_sweep_completes_a_run_that_stopped_half_way():
