@@ -38,7 +38,13 @@ for attempt in 1 2 3; do
   fi
 
   # Only the ledger and the scorecard are recorded; lock files are not.
-  git add -- ledger.jsonl $( [ -f SCORECARD.md ] && echo SCORECARD.md )
+  # Before the first claim neither may exist yet: that is a normal run.
+  files=()
+  for f in ledger.jsonl SCORECARD.md; do [ -f "$f" ] && files+=("$f"); done
+  if [ ${#files[@]} -eq 0 ]; then
+    echo "nothing to record yet"; exit 0
+  fi
+  git add -- "${files[@]}"
   if git diff --cached --quiet; then
     echo "nothing to record"; exit 0
   fi

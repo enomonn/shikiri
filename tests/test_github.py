@@ -574,6 +574,40 @@ def test_action_script_end_to_end():
     assert len(log) == 2 and all(l.startswith("shikiri-judge shikiri:") for l in log), log
 
 
+def test_action_script_first_run_with_no_prs():
+    # Right after installing: no merged PRs, no ledger branch yet.
+    if os.name == "nt":
+        return
+    srv = _serve(FakeGitHub())
+    td = Path(tempfile.mkdtemp())
+    remote = td / "remote" / "acme" / "app.git"
+    remote.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    (td / "ws" / ".github").mkdir(parents=True)
+    (td / "ws" / ".github" / "shikiri.json").write_text(
+        json.dumps({"reviewers": ["bot"]}), encoding="utf-8")
+    (td / "tmp").mkdir()
+    ev = td / "push.json"
+    ev.write_text(json.dumps({"ref": "refs/heads/main"}))
+    env = dict(os.environ, GITHUB_TOKEN="t", GITHUB_REPOSITORY=REPO,
+               GITHUB_SERVER_URL=f"file://{td / 'remote'}",
+               GITHUB_API_URL=f"http://127.0.0.1:{srv.server_port}",
+               GITHUB_WORKSPACE=str(td / "ws"), RUNNER_TEMP=str(td / "tmp"),
+               GITHUB_STEP_SUMMARY=str(td / "summary.md"), GITHUB_RUN_ID="1",
+               GITHUB_EVENT_PATH=str(ev), SHIKIRI_CONFIG=".github/shikiri.json",
+               SHIKIRI_BRANCH="shikiri-ledger", SHIKIRI_HOME=str(ROOT))
+    script = str(ROOT / "scripts" / "github-action.sh")
+    for cmd in ("register", "judge"):
+        r = subprocess.run(["bash", script], env=dict(env, SHIKIRI_COMMAND=cmd),
+                           capture_output=True, text=True)
+        assert r.returncode == 0, cmd + ": " + r.stderr + r.stdout
+    srv.shutdown()
+    branches = subprocess.run(["git", "-C", str(remote), "branch", "--list"],
+                              capture_output=True, text=True).stdout
+    # judge wrote a "no claims yet" scorecard; register had nothing to record
+    assert "shikiri-ledger" in branches
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
