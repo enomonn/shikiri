@@ -1,5 +1,7 @@
 # Shikiri（仕切り）
 
+[![test](https://github.com/enomonn/shikiri/actions/workflows/test.yml/badge.svg)](https://github.com/enomonn/shikiri/actions/workflows/test.yml)
+
 **A tamper-evident record of what your AIs claimed — and a scorecard of whether they were right.**
 
 Existing agent frameworks help AIs cooperate. Shikiri helps them *not*
@@ -20,8 +22,9 @@ separated, you need machinery for distrust, not just orchestration.
 ![Shikiri demo](assets/shikiri-demo.gif)
 
 > **Status: experimental (0.1).** The core — ledger, scorecard, vault,
-> MCP server — works and is tested on Linux. Windows and power-loss
-> behaviour are not verified yet. Recording outcomes is still manual;
+> MCP server — works, and the tests (including crash-injection
+> tests) pass on Linux, Windows and macOS in CI. Behaviour on real
+> power loss is not verified. Recording outcomes is still manual;
 > automating that is the next step (see [Roadmap](#roadmap)).
 
 ## Roles at a glance
