@@ -61,6 +61,12 @@ Use each bot's exact login as shown on its reviews.
 
 *(illustrative numbers)*
 
+**Works with habits you already have.** Shikiri learns what happened
+from two things teams do anyway: reverting a bad merge, and filing a
+bug. For bug reports to count, give them the `bug` label (or your own
+label, set in the config) and mention the PR, e.g. "Regression from
+#123". If your team already does that, there is nothing to change.
+
 What happens:
 
 - **After a merge** (on the push to your default branch), for each
