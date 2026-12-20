@@ -253,6 +253,13 @@ class _TermsMoved(Exception):
     pass
 
 
+def _fixed(entry, cfg):
+    """(terms, reviewers) fixed by a PR's first record."""
+    subj = entry["payload"]["subject"]
+    terms = {k: _terms(subj, cfg)[k] for k in _TERM_KEYS}
+    return terms, sorted(subj.get("reviewers", cfg["reviewers"]))
+
+
 def _register_once(gh, ledger, cfg, repo, number):
     pr = gh.get(f"repos/{repo}/pulls/{number}")
     if not pr.get("merged_at"):
@@ -260,12 +267,10 @@ def _register_once(gh, ledger, cfg, repo, number):
     fresh = Ledger(ledger.path).entries if ledger.path else ledger.entries
     earlier = _pr_entries(fresh, repo, number)
     if earlier:
-        first = earlier[0]["payload"]["subject"]
-        terms = {k: _terms(first, cfg)[k] for k in _TERM_KEYS}
-        reviewers = first.get("reviewers", list(cfg["reviewers"]))
+        terms, reviewers = _fixed(earlier[0], cfg)
     else:
         terms = {k: cfg[k] for k in _TERM_KEYS}
-        reviewers = list(cfg["reviewers"])
+        reviewers = sorted(cfg["reviewers"])
     eff = {**cfg, **terms}
     merged_at = parse_time(pr["merged_at"])
     head_sha = (pr.get("head") or {}).get("sha")
@@ -279,11 +284,14 @@ def _register_once(gh, ledger, cfg, repo, number):
                     "terms": terms, "reviewers": sorted(reviewers)}
 
     def same_terms(entries):
-        # Inside the ledger lock: if another run fixed this PR under
-        # other terms meanwhile, start over with those.
-        for e in _pr_entries(entries, repo, number):
-            if {k: _terms(e["payload"]["subject"], cfg)[k] for k in _TERM_KEYS} != terms:
-                raise _TermsMoved()
+        # Inside the ledger lock: the PR's *first* record is the
+        # reference. If another run made it meanwhile with other terms or
+        # another reviewer list, start over with those. Later records are
+        # not compared, so a ledger an older version left mixed does not
+        # block new runs.
+        mine = _pr_entries(entries, repo, number)
+        if mine and _fixed(mine[0], cfg) != (terms, reviewers):
+            raise _TermsMoved()
 
     result = {"pr": number, "registered": [], "already": [],
               "no_claim": [], "refused": refused}
@@ -343,7 +351,11 @@ def sweep(gh, ledger: Ledger, cfg: dict, repo: str, days: float = 14,
         if parse_time(pr["updated_at"]) < cutoff:
             break
         if pr.get("merged_at") and parse_time(pr["merged_at"]) >= cutoff:
-            r = register_merged_pr(gh, ledger, cfg, repo, pr["number"])
+            try:
+                r = register_merged_pr(gh, ledger, cfg, repo, pr["number"])
+            except RuntimeError as err:     # reported, never blocks the rest
+                done.append({"pr": pr["number"], "error": str(err)})
+                continue
             if r.get("registered") or r.get("no_claim"):
                 done.append(r)
     return done

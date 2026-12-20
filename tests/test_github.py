@@ -434,6 +434,46 @@ def test_concurrent_run_with_other_terms_is_followed():
     assert days == {"bot-a": 7, "bot-b": 7}, days
 
 
+def test_concurrent_run_with_another_reviewer_list_is_followed():
+    gh = FakeGitHub()
+    gh.add_pr(63, merged_h=0, reviews=[("bot-a", -1, "shikiri: bug_free=0.9")])
+    led = ledger()
+    real_append = led._append
+    def racing_append(kind, actor, payload, check=None):
+        if not any(e["kind"] != "init" for e in Ledger(led.path).entries):
+            other = Ledger(led.path)                     # same terms, other list
+            other._append("no_claim", "shikiri-github", {"reviewer": "bot-x", "subject": {
+                "kind": "pr", "repo": REPO, "pr": 63, "merged_at": ts(0),
+                "reviewers": ["bot-a", "bot-x"],
+                "terms": {k: sg.DEFAULT_CONFIG[k] for k in sg._TERM_KEYS}}})
+        return real_append(kind, actor, payload, check=check)
+    led._append = racing_append
+    sg.register_merged_pr(gh, led, cfg(reviewers=["bot-a", "bot-y"]), REPO, 63)
+    entries = Ledger(led.path).entries
+    lists = {tuple(e["payload"]["subject"]["reviewers"]) for e in entries}
+    assert lists == {("bot-a", "bot-x")}, lists                  # one list per PR
+    assert [e["payload"]["reviewer"] for e in entries if e["kind"] == "no_claim"] == ["bot-x"]
+
+
+def test_sweep_and_judge_survive_a_ledger_with_mixed_terms():
+    gh = FakeGitHub()
+    gh.add_pr(64, merged_h=0, reviews=[("bot-c", -1, "shikiri: bug_free=0.7")])
+    gh.issues = [{"number": 98, "labels": "bug", "created_at": ts(24 * 3),
+                  "updated_at": ts(24 * 3), "title": "x", "body": "from #64"}]
+    led = ledger()
+    base = {"kind": "pr", "repo": REPO, "pr": 64, "merged_at": ts(0), "base": "main",
+            "merge_sha": gh.pulls[64]["merge_commit_sha"]}
+    for actor, days in (("bot-a", 7), ("bot-b", 2)):       # left by an older version
+        led.register(actor, "x", {"bug_free": 0.9},
+                     subject={**base, "terms": {**{k: sg.DEFAULT_CONFIG[k] for k in
+                              sg._TERM_KEYS}, "window_days": days}})
+    swept = sg.sweep(gh, led, cfg(), REPO, now=T0 + timedelta(days=8))
+    assert not any("error" in d for d in swept), swept
+    j = sg.judge(gh, led, cfg(), REPO, now=T0 + timedelta(days=8))
+    got = {x["actor"]: x["bug_free"] for x in j["judged"]}
+    assert got == {"bot-a": False, "bot-b": True, "bot-c": False}, got   # c follows a (first)
+
+
 # ---------------------------------------------------------------------------
 # End to end: the real Action script, a local fake API, a local git remote
 # ---------------------------------------------------------------------------
