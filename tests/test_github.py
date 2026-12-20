@@ -1,0 +1,370 @@
+"""Tests for the GitHub automation, against a fake GitHub API.
+
+Covers the ways a scorecard could be made to lie: claims made or edited
+after the merge, a reviewer grading itself, cherry-picking easy PRs,
+inventing an easier question, look-alike PR numbers, late bug reports,
+and duplicate records from re-runs. The last test runs the real Action
+script end to end against a local HTTP fake and a local git remote."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import shikiri_github as sg  # noqa: E402
+from shikiri import BarrierViolation, Ledger  # noqa: E402
+
+REPO = "acme/app"
+T0 = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+
+
+def ts(hours):
+    return sg.iso(T0 + timedelta(hours=hours))
+
+
+class FakeGitHub:
+    """Serves the few REST endpoints shikiri_github uses."""
+
+    def __init__(self):
+        self.pulls, self.reviews, self.comments = {}, {}, {}
+        self.commits, self.issues = [], []
+
+    def add_pr(self, n, merged_h=0, base="main", reviews=(), comments=()):
+        self.pulls[n] = {"number": n, "merged_at": None if merged_h is None else ts(merged_h),
+                         "updated_at": ts(merged_h or 0),
+                         "merge_commit_sha": f"{n:04d}abcdef0123456789abcdef0123456789abcd",
+                         "base": {"ref": base}}
+        self.reviews[n] = [{"id": 1000 * n + i, "user": {"login": u},
+                            "submitted_at": ts(h), "body": b}
+                           for i, (u, h, b) in enumerate(reviews)]
+        self.comments[n] = [{"id": 2000 * n + i, "user": {"login": u},
+                             "created_at": ts(h), "updated_at": ts(e if e is not None else h),
+                             "body": b}
+                            for i, (u, h, b, e) in enumerate(comments)]
+
+    def get(self, path, params=None):
+        rest = path.strip("/").split("/")[3:]       # after repos/<owner>/<name>
+        if rest[0] == "pulls" and len(rest) == 2:
+            return self.pulls[int(rest[1])]
+        raise KeyError(path)
+
+    def paginate(self, path, params=None):
+        params = params or {}
+        rest = path.strip("/").split("/")[3:]
+        if rest == ["pulls"]:
+            return sorted(self.pulls.values(), key=lambda p: p["updated_at"], reverse=True)
+        if rest[0] == "pulls" and rest[2:] == ["reviews"]:
+            return self.reviews.get(int(rest[1]), [])
+        if rest[0] == "issues" and rest[2:] == ["comments"]:
+            return self.comments.get(int(rest[1]), [])
+        if rest == ["commits"]:
+            return [c for c in self.commits
+                    if params["since"] <= c["date"] <= params["until"]
+                    and c.get("branch", "main") == params.get("sha", "main")]
+        if rest == ["issues"]:
+            return [i for i in self.issues
+                    if params["labels"] in i["labels"] and i["updated_at"] >= params["since"]]
+        raise KeyError(path)
+
+
+def cfg(**kw):
+    c = dict(sg.DEFAULT_CONFIG)
+    c.update(kw)
+    return c
+
+
+def ledger():
+    return Ledger(Path(tempfile.mkdtemp()) / "l.jsonl")
+
+
+def test_parse_claim():
+    P = sg.parse_claim
+    assert P("Looks fine.\nshikiri: bug_free=0.8", "bug_free") == 0.8
+    assert P("SHIKIRI: Bug_Free = 85%", "bug_free") == 0.85
+    assert P("shikiri: bug_free=.9", "bug_free") == 0.9
+    assert P("shikiri: bug_free=0.3\nshikiri: bug_free=0.6", "bug_free") == 0.6  # last wins
+    assert P("shikiri: bug_free=1.4", "bug_free") is None                        # not a probability
+    assert P("shikiri: compiles=0.99", "bug_free") is None                       # no easier question
+    assert P("say `shikiri: bug_free=0.8` at the end", "bug_free") is None       # not its own line
+    assert P("```\nshikiri: bug_free=0.99\n```", "bug_free") is None             # quoted example
+    assert P("```\nx\n```\nshikiri: bug_free=0.7", "bug_free") == 0.7
+    assert P(None, "bug_free") is None
+
+
+def test_register_uses_only_text_from_before_the_merge():
+    gh = FakeGitHub()
+    gh.add_pr(7, merged_h=10,
+              reviews=[("coderabbitai[bot]", 2, "LGTM\nshikiri: bug_free=0.9"),
+                       ("late-bot", 11, "shikiri: bug_free=0.99")],
+              comments=[("copilot", 3, "shikiri: bug_free=70%", None),
+                        ("editor-bot", 4, "shikiri: bug_free=0.95", 12),  # edited later
+                        ("shikiri-judge", 5, "shikiri: bug_free=0.5", None),
+                        ("human", 6, "nice work", None)])
+    led = ledger()
+    r = sg.register_merged_pr(gh, led, cfg(), REPO, 7)
+    got = {x["actor"]: x["bug_free"] for x in r["registered"]}
+    assert got == {"coderabbitai[bot]": 0.9, "copilot": 0.7}, got
+    reasons = {x["login"]: x["reason"] for x in r["refused"]}
+    assert reasons == {"late-bot": "after merge", "editor-bot": "edited after merge",
+                       "shikiri-judge": "the judge cannot make claims"}
+    e = led.entries[0]
+    assert e["payload"]["subject"]["pr"] == 7 and e["payload"]["subject"]["source"]["body_sha256"]
+
+
+def test_reviewer_updates_before_merge_last_claim_counts():
+    gh = FakeGitHub()
+    gh.add_pr(3, merged_h=10, reviews=[("bot", 1, "shikiri: bug_free=0.4"),
+                                       ("bot", 5, "shikiri: bug_free=0.8")])
+    led = ledger()
+    sg.register_merged_pr(gh, led, cfg(), REPO, 3)
+    assert [e["payload"]["predictions"] for e in led.entries] == [{"bug_free": 0.8}]
+
+
+def test_unmerged_pr_is_skipped():
+    gh = FakeGitHub()
+    gh.add_pr(4, merged_h=None, reviews=[("bot", 1, "shikiri: bug_free=0.8")])
+    led = ledger()
+    assert sg.register_merged_pr(gh, led, cfg(), REPO, 4)["skipped"]
+    assert led.entries == []
+
+
+def test_missing_claims_are_recorded_and_reruns_add_nothing():
+    gh = FakeGitHub()
+    gh.add_pr(5, merged_h=10, reviews=[("bot-a", 1, "shikiri: bug_free=0.8")])
+    led = ledger()
+    c = cfg(reviewers=["bot-a", "bot-b"])
+    r = sg.register_merged_pr(gh, led, c, REPO, 5)
+    assert r["no_claim"] == ["bot-b"]
+    n = len(led.entries)
+    r = sg.register_merged_pr(gh, led, c, REPO, 5)   # re-run, e.g. a retried job
+    assert len(led.entries) == n and r["already"] == ["bot-a"] and r["no_claim"] == []
+    assert led.verify_chain()
+
+
+def test_judge_waits_then_detects_revert_and_bug_issues():
+    gh = FakeGitHub()
+    for n in (1, 2, 12, 20):
+        gh.add_pr(n, merged_h=0, reviews=[("bot", -1, "shikiri: bug_free=0.9")])
+    sha1 = gh.pulls[1]["merge_commit_sha"]
+    gh.commits = [{"sha": "r1", "date": ts(30), "commit": {"message":
+                   f'Revert "x"\n\nThis reverts commit {sha1}.'}}]
+    gh.issues = [
+        {"number": 90, "labels": "bug", "created_at": ts(40), "updated_at": ts(40),
+         "title": "crash", "body": "broken since #2"},
+        {"number": 91, "labels": "bug", "created_at": ts(40), "updated_at": ts(40),
+         "title": "x", "body": "see #120 and acme/app#1200"},       # look-alikes of #12
+        {"number": 92, "labels": "bug", "created_at": ts(24 * 9), "updated_at": ts(24 * 9),
+         "title": "late", "body": "regression from #20"},           # after the window
+        {"number": 93, "labels": "bug", "created_at": ts(40), "updated_at": ts(40),
+         "title": "pr", "body": "#20", "pull_request": {}},         # a PR, not an issue
+    ]
+    led = ledger()
+    for n in (1, 2, 12, 20):
+        sg.register_merged_pr(gh, led, cfg(), REPO, n)
+    early = sg.judge(gh, led, cfg(), REPO, now=T0 + timedelta(days=3))
+    assert early["judged"] == [] and len(early["waiting"]) == 4
+    r = sg.judge(gh, led, cfg(), REPO, now=T0 + timedelta(days=10))
+    got = {x["pr"]: x["bug_free"] for x in r["judged"]}
+    assert got == {1: False, 2: False, 12: True, 20: True}, got
+    outs = [e for e in led.entries if e["kind"] == "outcome"]
+    assert all(e["actor"] == "shikiri-judge" for e in outs)
+    ev = {e["payload"]["registration"]: e["payload"]["evidence"] for e in outs}
+    assert any(v["reverted_by"] == ["r1"] for v in ev.values())
+    assert any(v["bug_issues"] == [90] for v in ev.values())
+    again = sg.judge(gh, led, cfg(), REPO, now=T0 + timedelta(days=11))
+    assert again["judged"] == [] and led.verify_chain()
+
+
+def test_revert_is_looked_for_on_the_branch_the_pr_merged_into():
+    gh = FakeGitHub()
+    for n, base in ((8, "release"), (9, "main")):
+        gh.add_pr(n, merged_h=0, base=base,
+                  reviews=[("bot", -1, "shikiri: bug_free=0.9")])
+    sha8, sha9 = gh.pulls[8]["merge_commit_sha"], gh.pulls[9]["merge_commit_sha"]
+    gh.commits = [
+        {"sha": "a", "date": ts(5), "branch": "release",      # real revert of #8
+         "commit": {"message": f"This reverts commit {sha8}."}},
+        {"sha": "b", "date": ts(5), "branch": "experiment",   # not on main: ignore
+         "commit": {"message": f"This reverts commit {sha9}."}}]
+    led = ledger()
+    for n in (8, 9):
+        sg.register_merged_pr(gh, led, cfg(), REPO, n)
+    r = sg.judge(gh, led, cfg(), REPO, now=T0 + timedelta(days=8))
+    assert {x["pr"]: x["bug_free"] for x in r["judged"]} == {8: False, 9: True}
+
+
+def test_reviewer_cannot_grade_itself_or_be_the_judge():
+    led = ledger()
+    e = led.register("bot", "x", {"bug_free": 0.9},
+                     subject={"kind": "pr", "repo": REPO, "pr": 1})
+    try:
+        led.record_outcome("bot", e["seq"], {"bug_free": True}, authorized={"bot"})
+        assert False, "self-grading allowed"
+    except BarrierViolation:
+        pass
+    try:
+        sg.load_config(_write_cfg({"reviewers": ["shikiri-judge"]}))
+        assert False, "judge allowed as reviewer"
+    except ValueError:
+        pass
+
+
+def _write_cfg(data):
+    p = Path(tempfile.mkdtemp()) / "c.json"
+    p.write_text(json.dumps(data), encoding="utf-8")
+    return p
+
+
+def test_config_validation():
+    for bad in ({"reviewers": "bot"}, {"window_days": 0}, {"window_days": True},
+                {"prediction": "bug free"}, {"typo_key": 1}):
+        try:
+            sg.load_config(_write_cfg(bad))
+            assert False, f"accepted {bad}"
+        except ValueError:
+            pass
+    assert sg.load_config(None)["window_days"] == 7
+
+
+def test_scorecard_skill_calibration_and_coverage():
+    led = ledger()
+    c = cfg()
+    outcomes = [True] * 8 + [False] * 2          # base rate 80%
+    for i, y in enumerate(outcomes):
+        subj = {"kind": "pr", "repo": REPO, "pr": i}
+        regs = {"base-rate-bot": 0.8,            # always says the base rate
+                "oracle": 1.0 if y else 0.0,      # always right
+                "yes-man": 0.99}                  # always confident
+        for actor, p in regs.items():
+            e = led.register(actor, "x", {"bug_free": p}, subject=subj)
+            led.record_outcome("shikiri-judge", e["seq"], {"bug_free": y},
+                               authorized={"shikiri-judge"})
+        led._append("no_claim", "shikiri-github", {"reviewer": "shy-bot", "subject": subj})
+    card = sg.scorecard(led, c, REPO)
+    r = card["reviewers"]
+    assert card["base_rate"] == 0.8
+    assert abs(r["base-rate-bot"]["skill"]) < 1e-9
+    assert r["oracle"]["skill"] == 1.0
+    assert r["yes-man"]["skill"] < 0          # confident but adds nothing
+    assert r["shy-bot"]["missing"] == 10 and r["shy-bot"]["coverage"] == 0.0
+    assert r["oracle"]["coverage"] == 1.0
+    md = sg.report_markdown(card, c)
+    assert "Too few to judge" in md and "`yes-man`" in md and "shy-bot" in md
+
+
+def test_sweep_registers_missed_merges_once():
+    gh = FakeGitHub()
+    gh.add_pr(30, merged_h=0, reviews=[("bot", -1, "shikiri: bug_free=0.7")])
+    gh.add_pr(31, merged_h=None)
+    led = ledger()
+    done = sg.sweep(gh, led, cfg(), REPO, now=T0 + timedelta(days=1))
+    assert [d["pr"] for d in done] == [30]
+    assert sg.sweep(gh, led, cfg(), REPO, now=T0 + timedelta(days=1)) == []
+    assert len(led.entries) == 1
+
+
+# ---------------------------------------------------------------------------
+# End to end: the real Action script, a local fake API, a local git remote
+# ---------------------------------------------------------------------------
+
+def _serve(fake):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            page = int(q.pop("page", "1"))
+            q.pop("per_page", None)
+            try:
+                rest = u.path.strip("/").split("/")[3:]
+                data = (fake.get(u.path) if rest[0] == "pulls" and len(rest) == 2
+                        else list(fake.paginate(u.path, q)))
+            except KeyError:
+                self.send_response(404); self.end_headers(); return
+            if isinstance(data, list) and page > 1:
+                data = []
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_action_script_end_to_end():
+    if os.name == "nt":
+        return  # the Action runs on Linux runners
+    now = datetime.now(timezone.utc)
+    gh = FakeGitHub()
+    global T0
+    saved, T0 = T0, now - timedelta(days=10)
+    try:
+        gh.add_pr(1, merged_h=0, reviews=[("coderabbitai[bot]", -1, "shikiri: bug_free=0.9")])
+        gh.add_pr(2, merged_h=0, reviews=[("coderabbitai[bot]", -1, "shikiri: bug_free=0.8")])
+        sha2 = gh.pulls[2]["merge_commit_sha"]
+        gh.commits = [{"sha": "rv", "date": ts(20),
+                       "commit": {"message": f"This reverts commit {sha2}."}}]
+    finally:
+        T0 = saved
+    srv = _serve(gh)
+    td = Path(tempfile.mkdtemp())
+    remote = td / "remote" / "acme" / "app.git"
+    remote.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    ws = td / "ws" / ".github"
+    ws.mkdir(parents=True)
+    (ws / "shikiri.json").write_text(json.dumps(
+        {"reviewers": ["coderabbitai[bot]", "copilot"]}), encoding="utf-8")
+    summary = td / "summary.md"
+    env = dict(os.environ, GITHUB_TOKEN="t", GITHUB_REPOSITORY=REPO,
+               GITHUB_SERVER_URL=f"file://{td / 'remote'}",
+               GITHUB_API_URL=f"http://127.0.0.1:{srv.server_port}",
+               GITHUB_WORKSPACE=str(td / "ws"), RUNNER_TEMP=str(td / "tmp"),
+               GITHUB_STEP_SUMMARY=str(summary), GITHUB_RUN_ID="1",
+               SHIKIRI_CONFIG=".github/shikiri.json", SHIKIRI_BRANCH="shikiri-ledger",
+               SHIKIRI_HOME=str(ROOT))
+    (td / "tmp").mkdir()
+    script = str(ROOT / "scripts" / "github-action.sh")
+    for n in (1, 2):
+        ev = td / f"ev{n}.json"
+        ev.write_text(json.dumps({"pull_request": {"number": n}}))
+        r = subprocess.run(["bash", script], env=dict(env, SHIKIRI_COMMAND="register",
+                           GITHUB_EVENT_PATH=str(ev)), capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr + r.stdout
+    r = subprocess.run(["bash", script], env=dict(env, SHIKIRI_COMMAND="judge"),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr + r.stdout
+    srv.shutdown()
+    out = td / "out"
+    subprocess.run(["git", "clone", "-q", "-b", "shikiri-ledger", str(remote), str(out)],
+                   check=True)
+    led = Ledger(out / "ledger.jsonl")
+    kinds = [e["kind"] for e in led.entries]
+    assert kinds.count("register") == 2 and kinds.count("no_claim") == 2
+    assert kinds.count("outcome") == 2 and led.verify_chain()
+    card = (out / "SCORECARD.md").read_text(encoding="utf-8")
+    assert "coderabbitai[bot]" in card and "copilot" in card
+    assert "Shikiri scorecard" in summary.read_text(encoding="utf-8")
+    log = subprocess.run(["git", "-C", str(out), "log", "--format=%an %s"],
+                         capture_output=True, text=True).stdout.splitlines()
+    assert len(log) == 3 and all(l.startswith("shikiri-judge shikiri:") for l in log)
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print(f"ok {name}")
+    print("all tests passed")

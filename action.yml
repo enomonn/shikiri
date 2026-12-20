@@ -1,0 +1,29 @@
+name: Shikiri AI reviewer scorecard
+description: Record AI code reviewers' claims on merged PRs, judge them later from reverts and bug issues, and keep a scorecard.
+branding:
+  icon: check-square
+  color: gray-dark
+inputs:
+  command:
+    description: "register (on merge) or judge (daily: judge outcomes and write the scorecard)"
+    required: true
+  config:
+    description: Path to the config file in the checked-out repository
+    default: .github/shikiri.json
+  ledger-branch:
+    description: Branch that holds the ledger and SCORECARD.md
+    default: shikiri-ledger
+  token:
+    description: Token with contents:write (to push the ledger branch)
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        SHIKIRI_COMMAND: ${{ inputs.command }}
+        SHIKIRI_CONFIG: ${{ inputs.config }}
+        SHIKIRI_BRANCH: ${{ inputs.ledger-branch }}
+        SHIKIRI_HOME: ${{ github.action_path }}
+      run: bash "$SHIKIRI_HOME/scripts/github-action.sh"

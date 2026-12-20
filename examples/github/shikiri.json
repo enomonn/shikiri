@@ -1,0 +1,7 @@
+{
+  "reviewers": ["coderabbitai[bot]", "copilot-pull-request-reviewer[bot]"],
+  "prediction": "bug_free",
+  "window_days": 7,
+  "bug_label": "bug",
+  "judge": "shikiri-judge"
+}

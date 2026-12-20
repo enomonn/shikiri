@@ -1,0 +1,24 @@
+# Copy to .github/workflows/ — once a day, records outcomes whose window has
+# passed and updates SCORECARD.md on the shikiri-ledger branch.
+name: shikiri judge
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: read
+  issues: read
+concurrency:
+  group: shikiri-ledger
+  cancel-in-progress: false
+jobs:
+  judge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: enomonn/shikiri@v0.2
+        with:
+          command: judge

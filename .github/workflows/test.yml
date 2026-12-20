@@ -19,3 +19,4 @@ jobs:
       - run: python tests/test_shikiri.py
       - run: python tests/test_mcp.py
       - run: python tests/test_regressions.py
+      - run: python tests/test_github.py

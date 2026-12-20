@@ -451,8 +451,14 @@ class Ledger:
         return entry
 
     def register(self, actor: str, hypothesis: str,
-                 predictions: dict[str, float] | None = None) -> dict:
-        """Fix a hypothesis and probabilistic predictions before the fact."""
+                 predictions: dict[str, float] | None = None,
+                 subject: dict | None = None, check=None) -> dict:
+        """Fix a hypothesis and probabilistic predictions before the fact.
+
+        `subject` optionally says what the claim is about in machine-
+        readable form (e.g. a PR number and merge commit), so outcomes
+        can be found and recorded automatically. `check(entries)` runs
+        inside the lock, e.g. to refuse a duplicate claim."""
         if not isinstance(hypothesis, str) or not hypothesis.strip():
             raise ValueError("hypothesis must be a non-empty string")
         if len(hypothesis) > MAX_HYPOTHESIS:
@@ -469,12 +475,17 @@ class Ledger:
             if (isinstance(p, bool) or not isinstance(p, (int, float))
                     or not 0.0 <= p <= 1.0):
                 raise ValueError(f"prediction '{name}' not a probability: {p}")
-        return self._append("register", actor,
-                            {"hypothesis": hypothesis, "predictions": predictions})
+        payload = {"hypothesis": hypothesis, "predictions": predictions}
+        if subject is not None:
+            if not isinstance(subject, dict):
+                raise ValueError("subject must be a mapping")
+            payload["subject"] = subject
+        return self._append("register", actor, payload, check=check)
 
     def record_outcome(self, actor: str, registration_seq: int,
                        outcomes: dict[str, bool],
-                       authorized: set[str] | None = None) -> dict:
+                       authorized: set[str] | None = None,
+                       evidence: dict | None = None) -> dict:
         """Record an outcome once. Duplicate outcomes for the same
         registration are refused, and if `authorized` is given only
         those actors (e.g. the judge role) may record outcomes."""
@@ -501,9 +512,12 @@ class Ledger:
                         and e["payload"]["registration"] == registration_seq):
                     raise ValueError(
                         f"outcome already recorded for registration {registration_seq}")
-        return self._append("outcome", actor,
-                            {"registration": registration_seq, "outcomes": outcomes},
-                            check=check)
+        payload = {"registration": registration_seq, "outcomes": outcomes}
+        if evidence is not None:
+            if not isinstance(evidence, dict):
+                raise ValueError("evidence must be a mapping")
+            payload["evidence"] = evidence
+        return self._append("outcome", actor, payload, check=check)
 
     def head(self) -> str:
         """Latest entry hash. Anchor this externally (git push,

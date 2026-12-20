@@ -21,11 +21,79 @@ separated, you need machinery for distrust, not just orchestration.
 
 ![Shikiri demo](assets/shikiri-demo.gif)
 
-> **Status: experimental (0.1).** The core — ledger, scorecard, vault,
-> MCP server — works, and the tests (including crash-injection
+> **Status: experimental (0.2).** Tests (including crash-injection
 > tests) pass on Linux, Windows and macOS in CI. Behaviour on real
-> power loss is not verified. Recording outcomes is still manual;
-> automating that is the next step (see [Roadmap](#roadmap)).
+> power loss is not verified. The GitHub automation is new: please
+> report anything odd in an issue.
+
+## Score your AI code reviewers automatically (GitHub)
+
+Install once; a scorecard of your AI reviewers builds itself. No
+manual bookkeeping.
+
+**1. Ask each AI reviewer to end its review with one line.** Put this
+in its instructions (most AI reviewers, such as CodeRabbit, Copilot,
+Codex and Claude, accept repository-level review instructions):
+
+```text
+At the end of every review, on its own line, write
+shikiri: bug_free=<probability from 0 to 1 that this PR introduces no bug>
+```
+
+**2. Add the config and two workflows** (copy from
+[`examples/github/`](examples/github/)):
+
+```text
+.github/shikiri.json                    # reviewers' GitHub logins, e.g. coderabbitai[bot]
+.github/workflows/shikiri-register.yml  # on merge: record the claims
+.github/workflows/shikiri-judge.yml     # daily: judge outcomes, update scorecard
+```
+
+Use each bot's exact login as shown on its reviews.
+
+**3. Read the scorecard** in each daily run's summary, or in
+`SCORECARD.md` on the `shikiri-ledger` branch:
+
+| Reviewer | Claims | Missing | Judged | Brier | Skill vs base rate |
+|---|---|---|---|---|---|
+| `coderabbitai[bot]` | 41 | 3 | 35 | 0.142 | +0.210 |
+| `copilot-…[bot]` | 38 | 6 | 33 | 0.181 | −0.040 |
+
+*(illustrative numbers)*
+
+What happens:
+
+- **On merge**, every review and PR comment written *before the merge*
+  is read; each reviewer's last `shikiri:` line becomes a claim in the
+  ledger. Claims made after the merge, comments edited after the merge,
+  and claims by the judge are refused.
+- **After the window** (default 7 days), a program — the judge, never a
+  reviewer — records the outcome: *not bug-free* if the merge was
+  reverted on its branch, or an issue labelled `bug` referencing the PR
+  was opened in the window.
+- **The scorecard** shows the Brier score, and **skill against simply
+  predicting the base rate**: if 95% of your PRs are fine anyway,
+  saying "95% bug-free" every time scores 0. It also shows calibration
+  ("said 90% → right 70% of the time") and warns while there are fewer
+  than 20 outcomes.
+
+Built so a reviewer cannot flatter its own score:
+
+- **No cherry-picking.** Every merged PR is a question. A listed
+  reviewer that makes no claim gets a `Missing` mark instead of quietly
+  skipping hard PRs.
+- **No easier questions.** Only the one prediction name in the config
+  (`bug_free`) is read.
+- **No self-grading.** The judge is a separate actor; the ledger
+  refuses an outcome recorded by the claim's author.
+- **History you can check.** The ledger lives on its own branch; every
+  commit anchors its hash chain.
+
+Honest limits: "no revert and no bug issue" is a signal, not proof that
+a PR was bug-free. GitHub's API does not expose edit times of review
+bodies, so a review edited after merge is not detected (GitHub's UI
+marks it as edited). Needs `pull_request_target` (it never checks out or
+runs PR code) and `contents: write` to push the ledger branch.
 
 ## Roles at a glance
 
@@ -168,11 +236,11 @@ args = ["-m", "shikiri_mcp", "--ledger", "shikiri-ledger.jsonl", "--actor", "rev
   Anchor `ledger.anchor()` externally — push it to a git remote,
   timestamp it (e.g. OpenTimestamps), or copy it to another machine.
   Only an external anchor proves a registration predates its outcome.
-- **The scorecard can be gamed today.** An AI that chooses which
-  claims to register can stick to easy ones ("typo fix PR is bug-free:
-  99%") and look well calibrated. Until the fixes in the
-  [Roadmap](#roadmap) land, treat a scorecard as meaningful only if
-  someone other than the AI decides what gets claimed.
+- **A scorecard is only as fair as who picks the questions.** With the
+  GitHub automation, every merged PR is a question and missing claims
+  are shown. With the bare CLI or MCP server, an AI that chooses what
+  to register can stick to easy claims; the base-rate skill score
+  blunts that, but treat such a scorecard with care.
 - The vault's one-draw rule is reconstructed from the ledger, so
   recreating the `Vault` or restarting does not reset it. The seed
   itself is never written to the ledger.
@@ -211,33 +279,24 @@ machine, away from the builders. `--result` accepts only `true` or
 `false`; anything else is refused rather than recorded.
 
 Run the demo: `python3 examples/demo.py`
-Run the tests: `python3 tests/test_shikiri.py && python3 tests/test_mcp.py && python3 tests/test_regressions.py`
+Run the tests: `python3 tests/test_shikiri.py && python3 tests/test_mcp.py && python3 tests/test_regressions.py && python3 tests/test_github.py`
 
 Standard library only. Python 3.10+.
 
 ## Roadmap
 
-The goal: install it once, and a scorecard of your AI reviewers
-(Copilot, CodeRabbit, Codex, Claude, ...) builds itself — no manual
-bookkeeping. Planned, in order:
+Done in 0.2: automatic outcomes on GitHub, missing claims shown, one
+fixed prediction name, base-rate skill score, calibration.
 
-1. **GitHub Action: automatic outcomes.** When a PR is merged, record
-   the AI reviewer's claim; later, record what happened from signals
-   GitHub already has — the PR was reverted, a `bug` issue references
-   it, or CI broke after merge.
-2. **No cherry-picking.** The questions come from CI, not from the AI:
-   every PR gets a claim slot, and unanswered ones show up on the
-   scorecard as missing. Prediction names come from a fixed template.
-3. **Skill, not just accuracy.** Score against the base rate (Brier
-   skill score), so saying "99% bug-free" where 99% of PRs are fine
-   anyway earns nothing. Show calibration ("said 80%, right 60% of the
-   time") and warn when there are too few outcomes to judge.
-4. `shikiri pending`: claims still waiting for an outcome, with due
-   dates.
-5. Japanese README.
+Next:
 
-Would you use the GitHub Action? Which AI reviewer would you want to
-score? Please say so in an issue — that decides what gets built first.
+1. Detect review bodies edited after merge (GitHub GraphQL `lastEditedAt`).
+2. More outcome signals: CI broken on the base branch right after merge.
+3. `shikiri pending`: claims still waiting for an outcome, with due dates.
+4. Japanese README.
+
+Which AI reviewer would you want to score? Which signal matters most to
+you? Please say so in an issue — that decides what gets built first.
 
 ## Why
 

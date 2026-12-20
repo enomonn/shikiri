@@ -24,7 +24,7 @@ import sys
 from shikiri import Ledger
 
 SERVER_NAME = "shikiri"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 TOOLS = [

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shikiri"
-version = "0.1.0"
+version = "0.2.0"
 description = "A tamper-evident record of what your AIs claimed, and a scorecard of whether they were right"
 readme = "README.md"
 license = { text = "MIT" }
@@ -27,6 +27,7 @@ Issues = "https://github.com/enomonn/shikiri/issues"
 [project.scripts]
 shikiri = "shikiri_cli:main"
 shikiri-mcp = "shikiri_mcp:main"
+shikiri-github = "shikiri_github:main"
 
 [tool.setuptools]
-py-modules = ["shikiri", "shikiri_cli", "shikiri_mcp"]
+py-modules = ["shikiri", "shikiri_cli", "shikiri_mcp", "shikiri_github"]
