@@ -69,8 +69,9 @@ What happens:
   the merge, claims by the judge, and claims about code that later
   changed (a review of an older commit, or a comment made before the
   last push). The judging terms (window, label, prediction name, judge)
-  are fixed in the ledger with the claims; changing the config later
-  only affects PRs merged later, and the scorecard keeps claims judged
+  and the list of expected reviewers are fixed per PR by the first run
+  that records it; re-runs and resumed runs reuse them. Changing the
+  config later only affects PRs merged later, and the scorecard keeps claims judged
   under different terms in separate tables instead of mixing them.
 - **After the window** (default 7 days), a program — the judge, never a
   reviewer — records the outcome: *not bug-free* if the merge was

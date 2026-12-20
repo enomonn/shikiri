@@ -227,50 +227,90 @@ def _same_pr(e, repo, number) -> bool:
     return s.get("repo") == repo and s.get("pr") == number
 
 
+def _pr_entries(entries, repo, number):
+    return [e for e in entries if e["kind"] in ("register", "no_claim")
+            and _same_pr(e, repo, number)]
+
+
 def register_merged_pr(gh, ledger: Ledger, cfg: dict, repo: str,
                        number: int) -> dict:
+    """Register a merged PR's claims and missing marks.
+
+    The judging terms and the list of expected reviewers are fixed per
+    PR by the first run that records anything for it. Every later run
+    for the same PR (a re-run, the daily sweep, a run that resumes after
+    a crash) reuses them, even if the config has changed since, so all
+    reviewers of one PR are judged under the same terms."""
+    for _ in range(3):
+        try:
+            return _register_once(gh, ledger, cfg, repo, number)
+        except _TermsMoved:
+            continue   # another run fixed this PR first; retry with its terms
+    raise RuntimeError(f"terms for {repo}#{number} keep changing; retry later")
+
+
+class _TermsMoved(Exception):
+    pass
+
+
+def _register_once(gh, ledger, cfg, repo, number):
     pr = gh.get(f"repos/{repo}/pulls/{number}")
     if not pr.get("merged_at"):
         return {"pr": number, "skipped": "not merged"}
+    fresh = Ledger(ledger.path).entries if ledger.path else ledger.entries
+    earlier = _pr_entries(fresh, repo, number)
+    if earlier:
+        first = earlier[0]["payload"]["subject"]
+        terms = {k: _terms(first, cfg)[k] for k in _TERM_KEYS}
+        reviewers = first.get("reviewers", list(cfg["reviewers"]))
+    else:
+        terms = {k: cfg[k] for k in _TERM_KEYS}
+        reviewers = list(cfg["reviewers"])
+    eff = {**cfg, **terms}
     merged_at = parse_time(pr["merged_at"])
     head_sha = (pr.get("head") or {}).get("sha")
     claims, refused = _claims_before_merge(gh, repo, number, merged_at,
-                                           head_sha, cfg)
-    # The judging terms are fixed now, with the claims. Changing the
-    # config later only affects PRs merged later.
+                                           head_sha, eff)
     subject_base = {"kind": "pr", "repo": repo, "pr": number,
                     "merge_sha": pr.get("merge_commit_sha"),
                     "head_sha": head_sha,
                     "base": (pr.get("base") or {}).get("ref"),
                     "merged_at": iso(merged_at),
-                    "terms": {k: cfg[k] for k in
-                              ("prediction", "window_days", "bug_label", "judge")}}
+                    "terms": terms, "reviewers": sorted(reviewers)}
+
+    def same_terms(entries):
+        # Inside the ledger lock: if another run fixed this PR under
+        # other terms meanwhile, start over with those.
+        for e in _pr_entries(entries, repo, number):
+            if {k: _terms(e["payload"]["subject"], cfg)[k] for k in _TERM_KEYS} != terms:
+                raise _TermsMoved()
+
     result = {"pr": number, "registered": [], "already": [],
               "no_claim": [], "refused": refused}
     for login, c in sorted(claims.items()):
         def check(entries, login=login):
+            same_terms(entries)
             # One decision per reviewer per PR: a claim, or a "missing"
             # mark. Whichever was recorded first stands.
-            if any(_same_pr(e, repo, number) and (
-                    (e["kind"] == "register" and e["actor"] == login)
-                    or (e["kind"] == "no_claim"
-                        and e["payload"].get("reviewer") == login))
-                   for e in entries):
+            if any((e["kind"] == "register" and e["actor"] == login)
+                   or (e["kind"] == "no_claim"
+                       and e["payload"].get("reviewer") == login)
+                   for e in _pr_entries(entries, repo, number)):
                 raise _Duplicate()
         try:
             e = ledger.register(
                 login, f"{repo}#{number} is bug-free",
-                {cfg["prediction"]: c["p"]},
+                {terms["prediction"]: c["p"]},
                 subject={**subject_base, "source": c["source"]}, check=check)
             result["registered"].append({"actor": login, "seq": e["seq"],
-                                         cfg["prediction"]: c["p"]})
+                                         terms["prediction"]: c["p"]})
         except _Duplicate:
             result["already"].append(login)
-    for login in sorted(set(cfg["reviewers"]) - set(claims)):
+    for login in sorted(set(reviewers) - set(claims)):
         def check(entries, login=login):
-            if any(e["kind"] in ("register", "no_claim")
-                   and (e["actor"] == login or e["payload"].get("reviewer") == login)
-                   and _same_pr(e, repo, number) for e in entries):
+            same_terms(entries)
+            if any(e["actor"] == login or e["payload"].get("reviewer") == login
+                   for e in _pr_entries(entries, repo, number)):
                 raise _Duplicate()
         try:
             ledger._append("no_claim", "shikiri-github",
@@ -367,15 +407,17 @@ def judge(gh, ledger: Ledger, cfg: dict, repo: str,
     now = now or datetime.now(timezone.utc)
     judged = {e["payload"]["registration"] for e in ledger.entries
               if e["kind"] == "outcome"}
-    by_pr: dict[int, list] = {}
+    by_pr: dict[tuple, list] = {}
     for e in ledger.entries:
         s = e["payload"].get("subject") or {}
         if (e["kind"] == "register" and s.get("kind") == "pr"
                 and s.get("repo") == repo and e["seq"] not in judged
                 and _terms(s, cfg)["prediction"] in e["payload"]["predictions"]):
-            by_pr.setdefault(s["pr"], []).append(e)
+            # Grouped by PR *and* terms: claims recorded under different
+            # terms (e.g. by an older version) are judged separately.
+            by_pr.setdefault((s["pr"], _terms_key(_terms(s, cfg))), []).append(e)
     result = {"judged": [], "waiting": []}
-    for number, regs in sorted(by_pr.items()):
+    for (number, _), regs in sorted(by_pr.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
         subject = regs[0]["payload"]["subject"]
         terms = _terms(subject, cfg)       # as fixed when the claims were made
         window_end = (parse_time(subject["merged_at"])

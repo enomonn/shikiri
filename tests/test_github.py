@@ -367,6 +367,73 @@ def test_sweep_completes_a_run_that_stopped_half_way():
     assert len(led.entries) == 3 and led.verify_chain()
 
 
+def test_terms_are_fixed_per_pr_even_across_interrupted_runs():
+    # Review scenario: a run registers A under 7-day terms and stops; the
+    # config is changed to 2 days; the next run registers B. B must be
+    # judged under the PR's 7-day terms, like A.
+    gh = FakeGitHub()
+    gh.add_pr(60, merged_h=0, reviews=[("bot-a", -1, "shikiri: bug_free=0.9")])
+    gh.issues = [{"number": 96, "labels": "bug", "created_at": ts(24 * 3),
+                  "updated_at": ts(24 * 3), "title": "x", "body": "from #60"}]
+    led = ledger()
+    c7 = cfg(window_days=7, reviewers=["bot-a"])
+    sg.register_merged_pr(gh, led, c7, REPO, 60)
+    gh.reviews[60].append({"id": 2, "user": {"login": "bot-b"}, "submitted_at": ts(-1),
+                           "body": "shikiri: bug_free=0.8", "commit_id": "head"})
+    c2 = cfg(window_days=2, reviewers=["bot-a", "bot-b", "bot-c"])
+    r = sg.register_merged_pr(gh, led, c2, REPO, 60)
+    assert [x["actor"] for x in r["registered"]] == ["bot-b"]
+    assert r["no_claim"] == []                    # bot-c was not expected for this PR
+    terms = {e["actor"]: e["payload"]["subject"]["terms"]["window_days"]
+             for e in led.entries if e["kind"] == "register"}
+    assert terms == {"bot-a": 7, "bot-b": 7}
+    j = sg.judge(gh, led, c2, REPO, now=T0 + timedelta(days=8))
+    assert {x["actor"]: x["bug_free"] for x in j["judged"]} == {"bot-a": False, "bot-b": False}
+    groups = sg.scorecard(led, c2, REPO)["groups"]
+    assert len(groups) == 1 and groups[0]["terms"]["window_days"] == 7
+
+
+def test_mixed_terms_already_in_a_ledger_are_judged_separately():
+    # Entries written by an older version, with different terms for one PR.
+    gh = FakeGitHub()
+    gh.add_pr(61, merged_h=0)
+    gh.issues = [{"number": 97, "labels": "bug", "created_at": ts(24 * 3),
+                  "updated_at": ts(24 * 3), "title": "x", "body": "from #61"}]
+    led = ledger()
+    base = {"kind": "pr", "repo": REPO, "pr": 61, "merged_at": ts(0), "base": "main",
+            "merge_sha": gh.pulls[61]["merge_commit_sha"]}
+    for actor, days in (("bot-a", 7), ("bot-b", 2)):
+        led.register(actor, "x", {"bug_free": 0.9},
+                     subject={**base, "terms": {**{k: sg.DEFAULT_CONFIG[k] for k in
+                              sg._TERM_KEYS}, "window_days": days}})
+    j = sg.judge(gh, led, cfg(), REPO, now=T0 + timedelta(days=8))
+    assert {x["actor"]: x["bug_free"] for x in j["judged"]} == {"bot-a": False, "bot-b": True}
+
+
+def test_concurrent_run_with_other_terms_is_followed():
+    # Another run fixes the PR under 7-day terms between our read and our
+    # write: our write must notice inside the lock and adopt those terms.
+    gh = FakeGitHub()
+    gh.add_pr(62, merged_h=0, reviews=[("bot-a", -1, "shikiri: bug_free=0.9"),
+                                       ("bot-b", -1, "shikiri: bug_free=0.8")])
+    led = ledger()
+    real_register = led.register
+    def racing_register(*a, **kw):
+        if not any(e["kind"] == "register" for e in Ledger(led.path).entries):
+            other = Ledger(led.path)
+            other.register("bot-a", "x", {"bug_free": 0.9},
+                           subject={"kind": "pr", "repo": REPO, "pr": 62,
+                                    "merged_at": ts(0), "reviewers": ["bot-a", "bot-b"],
+                                    "terms": {**{k: sg.DEFAULT_CONFIG[k] for k in
+                                              sg._TERM_KEYS}, "window_days": 7}})
+        return real_register(*a, **kw)
+    led.register = racing_register
+    sg.register_merged_pr(gh, led, cfg(window_days=2), REPO, 62)
+    days = {e["actor"]: e["payload"]["subject"]["terms"]["window_days"]
+            for e in Ledger(led.path).entries if e["kind"] == "register"}
+    assert days == {"bot-a": 7, "bot-b": 7}, days
+
+
 # ---------------------------------------------------------------------------
 # End to end: the real Action script, a local fake API, a local git remote
 # ---------------------------------------------------------------------------
