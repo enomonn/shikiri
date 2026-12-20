@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shikiri"
+version = "0.1.0"
+description = "A tamper-evident record of what your AIs claimed, and a scorecard of whether they were right"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["multi-agent", "ai-safety", "evaluation", "pre-registration",
+            "separation-of-duties", "audit"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/enomonn/shikiri"
+Issues = "https://github.com/enomonn/shikiri/issues"
+
+[project.scripts]
+shikiri = "shikiri_cli:main"
+shikiri-mcp = "shikiri_mcp:main"
+
+[tool.setuptools]
+py-modules = ["shikiri", "shikiri_cli", "shikiri_mcp"]
